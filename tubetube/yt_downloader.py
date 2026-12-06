@@ -88,6 +88,9 @@ class PlaylistResolver:
     @staticmethod
     def folder_name(info):
         title = info.get("title") or info.get("id") or PlaylistConfig.DEFAULT_TITLE
+        topic_match = PlaylistConfig.TOPIC_ARTIST_PATTERN.match(str(title))
+        if topic_match:
+            title = topic_match.group("artist")
         return re.sub(PlaylistConfig.INVALID_FOLDER_CHARS, "-", str(title)).strip() or PlaylistConfig.DEFAULT_TITLE
 
     @staticmethod
