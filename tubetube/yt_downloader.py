@@ -28,11 +28,15 @@ class PlaylistConfig:
     TOPIC_ARTIST_PATTERN = re.compile(r"^(?P<artist>.+?)\s+-\s+(?:Topic|Releases)\b")
     TRACK_NUMBER_PAD = 2
 
-    FALLBACK_TAB = "releases"
-    CHANNEL_ROOT_PATTERN = re.compile(r"^(https?://(?:www\.|m\.|music\.)?youtube\.com/(?:channel/UC[\w-]{22}|@[\w.\-]+))/?(?:\?.*)?$")
+    CHANNEL_ROOT_PATTERN = re.compile(
+        r"^(https?://(?:www\.|m\.|music\.)?youtube\.com/"
+        r"(?:channel/UC[\w-]{22}|@[\w.\-]+))"
+        r"(?:/(?:videos|releases))?/?(?:\?.*)?$"
+    )
+    CHANNEL_TABS = ("videos", "releases")
 
     EMPTY_TOAST_TITLE = "Nothing found to download"
-    EMPTY_TOAST_BODY = "No videos were found at {url}. For a Topic channel, try adding /{tab} to the end of the URL."
+    EMPTY_TOAST_BODY = "No videos or releases were found at {url}."
 
 
 class PlaylistResolver:
@@ -47,9 +51,12 @@ class PlaylistResolver:
             self.filename_format = PlaylistConfig.TOPIC_FILENAME_FORMAT_DEFAULT
 
     @staticmethod
-    def fallback_url(url):
+    def fallback_urls(url):
         match = PlaylistConfig.CHANNEL_ROOT_PATTERN.match(url or "")
-        return f"{match.group(1)}/{PlaylistConfig.FALLBACK_TAB}" if match else None
+        if not match:
+            return []
+        base_url = match.group(1)
+        return [f"{base_url}/{tab}" for tab in PlaylistConfig.CHANNEL_TABS]
 
     @staticmethod
     def is_playlist_link(entry):
@@ -231,36 +238,65 @@ class DownloadManager:
                 self.socketio.emit("toast", {"title": "Duplicate URL", "body": f"The video '{url}' is already in the queue or being processed."})
                 return
 
+        yt_info_dict = None
+        extraction_error = None
+
         try:
             yt_info_dict = self.ydl_for_parsing.extract_info(url, download=False)
-            logging.info(f"Extracted info for {yt_info_dict.get('title', 'unknown')}")
-
+            if yt_info_dict:
+                logging.info(f"Extracted info for {yt_info_dict.get('title', 'unknown')}")
         except Exception as e:
-            logging.error(f"Error extracting info: {e}")
-            logging.error(f"Nothing Added to Queue")
-            self.socketio.emit("toast", {"title": "Failed to add item to the queue.", "body": f"Please check the URL.\n\n {str(e)}"})
+            extraction_error = e
+            logging.warning(f"Initial extraction failed for {url}: {e}")
+
+        if yt_info_dict and "entries" not in yt_info_dict:
+            self._enqueue_item(yt_info_dict, item_info)
             return
 
-        if "entries" in yt_info_dict:
+        queued = 0
+        if yt_info_dict and yt_info_dict.get("entries"):
             queued = self._queue_playlist(yt_info_dict, item_info)
 
-            if queued == 0:
-                retry_url = PlaylistResolver.fallback_url(url)
-                if retry_url:
-                    logging.info(f"Nothing found at {url}. Trying {retry_url}")
-                    try:
-                        retry_info = self.ydl_for_parsing.extract_info(retry_url, download=False)
-                        if retry_info and "entries" in retry_info:
-                            queued = self._queue_playlist(retry_info, item_info)
-                    except Exception as e:
-                        logging.error(f"Error extracting info from {retry_url}: {e}")
+        if queued == 0:
+            seen = set()
+            combined_entries = []
 
-            if queued == 0:
-                logging.warning(f"No downloadable items found at {url}")
-                body = PlaylistConfig.EMPTY_TOAST_BODY.format(url=url, tab=PlaylistConfig.FALLBACK_TAB)
-                self.socketio.emit("toast", {"title": PlaylistConfig.EMPTY_TOAST_TITLE, "body": body})
-        else:
-            self._enqueue_item(yt_info_dict, item_info)
+            for candidate_url in PlaylistResolver.fallback_urls(url):
+                try:
+                    logging.info(f"Trying YouTube channel tab: {candidate_url}")
+                    tab_info = self.ydl_for_parsing.extract_info(candidate_url, download=False)
+                    if not tab_info or not tab_info.get("entries"):
+                        continue
+
+                    for entry in tab_info["entries"]:
+                        if not entry:
+                            continue
+                        entry_id = entry.get("id") or entry.get("url") or entry.get("webpage_url")
+                        if entry_id and entry_id in seen:
+                            continue
+                        if entry_id:
+                            seen.add(entry_id)
+                        combined_entries.append(entry)
+
+                except Exception as e:
+                    logging.warning(f"Could not extract {candidate_url}: {e}")
+
+            if combined_entries:
+                playlist_info = {
+                    "title": (yt_info_dict or {}).get("title") or "YouTube Channel",
+                    "entries": combined_entries,
+                }
+                queued = self._queue_playlist(playlist_info, item_info)
+
+        if queued == 0:
+            logging.warning(f"No downloadable items found at {url}")
+            body = PlaylistConfig.EMPTY_TOAST_BODY.format(url=url)
+            if extraction_error:
+                body = f"{body}\n\nInitial error: {extraction_error}"
+            self.socketio.emit("toast", {
+                "title": PlaylistConfig.EMPTY_TOAST_TITLE,
+                "body": body,
+            })
 
     def _queue_playlist(self, playlist_info, item_info):
         base_folder = item_info.get("folder_name")
@@ -354,7 +390,6 @@ class DownloadManager:
             "ffmpeg_location": self.ffmpeg_location,
             "writethumbnail": True,
             "quiet": not self.verbose_ytdlp,
-            "extract_flat": True,
             "format": download_format,
             "updatetime": False,
             "live_from_start": True,
