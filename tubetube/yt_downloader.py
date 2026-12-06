@@ -34,6 +34,7 @@ class PlaylistConfig:
         r"(?:/(?:videos|releases|featured|shorts|streams|playlists))?/?(?:\?.*)?$"
     )
     CHANNEL_TABS = ("videos", "releases")
+    CHANNEL_ID_PATTERN = re.compile(r"/channel/(UC[\w-]{22})")
 
     EMPTY_TOAST_TITLE = "Nothing found to download"
     EMPTY_TOAST_BODY = "No videos or releases were found at {url}."
@@ -299,6 +300,54 @@ class DownloadManager:
         else:
             self._enqueue_item(info, item_info)
 
+    def _ytmusic_artist_entries(self, channel_url):
+        from ytmusicapi import YTMusic
+
+        match = PlaylistConfig.CHANNEL_ID_PATTERN.search(channel_url or "")
+        if not match:
+            return None, []
+
+        ytm = YTMusic()
+        artist = ytm.get_artist(match.group(1))
+        entries, seen = [], set()
+        for section in ("albums", "singles"):
+            block = artist.get(section) or {}
+            items = block.get("results") or []
+            if block.get("browseId") and block.get("params"):
+                items = ytm.get_artist_albums(block["browseId"], block["params"], limit=None)
+            for item in items:
+                browse_id = item.get("browseId")
+                if not browse_id or browse_id in seen:
+                    continue
+                seen.add(browse_id)
+                try:
+                    album = ytm.get_album(browse_id)
+                except Exception as e:
+                    logging.warning(f"Could not read release {item.get('title')}: {e}")
+                    continue
+                playlist_id = album.get("audioPlaylistId")
+                if playlist_id:
+                    entries.append({
+                        "_type": "url",
+                        "ie_key": "YoutubeTab",
+                        "id": playlist_id,
+                        "url": f"https://www.youtube.com/playlist?list={playlist_id}",
+                        "title": album.get("title") or item.get("title"),
+                    })
+                else:
+                    for track in album.get("tracks") or []:
+                        if track.get("videoId"):
+                            entries.append({
+                                "_type": "url",
+                                "ie_key": "Youtube",
+                                "id": track["videoId"],
+                                "url": f"https://www.youtube.com/watch?v={track['videoId']}",
+                                "title": track.get("title"),
+                            })
+
+        name = artist.get("name")
+        return (f"{name} - Topic" if name else None), entries
+
     def _queue_channel_tabs(self, original_url, candidate_urls, item_info):
         combined_entries = []
         seen_entries = set()
@@ -324,6 +373,15 @@ class DownloadManager:
             except Exception as e:
                 tab_errors.append(f"{candidate_url}: {e}")
                 logging.warning(f"Could not extract {candidate_url}: {e}")
+
+        if not combined_entries:
+            logging.info(f"yt-dlp found nothing at {original_url}; trying YouTube Music lookup")
+            try:
+                music_title, combined_entries = self._ytmusic_artist_entries(original_url)
+                channel_title = music_title or channel_title
+            except Exception as e:
+                tab_errors.append(f"YouTube Music lookup: {e}")
+                logging.warning(f"YouTube Music lookup failed for {original_url}: {e}")
 
         if not combined_entries:
             body = PlaylistConfig.EMPTY_TOAST_BODY.format(url=original_url)
