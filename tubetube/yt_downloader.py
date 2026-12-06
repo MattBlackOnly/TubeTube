@@ -10,6 +10,112 @@ from settings import DownloadCancelledException
 import helpers
 
 
+class PlaylistConfig:
+
+    FOLDER_PER_ALBUM_ENV = "FOLDER_PER_ALBUM"
+    FOLDER_PER_ALBUM_DEFAULT = "False"
+
+    MAX_DEPTH = 3
+    PLAYLIST_IE_KEYS = ("YoutubeTab", "YoutubePlaylist")
+    PLAYLIST_URL_MARKER = "youtube.com/playlist?list="
+
+    FOLDER_SEPARATOR = "/"
+    INVALID_FOLDER_CHARS = r'[<>:"/\\|?*]'
+    DEFAULT_TITLE = "Playlist"
+
+    TOPIC_FILENAME_FORMAT_ENV = "TOPIC_FILENAME_FORMAT"
+    TOPIC_FILENAME_FORMAT_DEFAULT = "{artist} - {title}"
+    TOPIC_ARTIST_PATTERN = re.compile(r"^(?P<artist>.+?)\s+-\s+(?:Topic|Releases)\b")
+    TRACK_NUMBER_PAD = 2
+
+    FALLBACK_TAB = "releases"
+    CHANNEL_ROOT_PATTERN = re.compile(r"^(https?://(?:www\.|m\.|music\.)?youtube\.com/(?:channel/UC[\w-]{22}|@[\w.\-]+))/?(?:\?.*)?$")
+
+    EMPTY_TOAST_TITLE = "Nothing found to download"
+    EMPTY_TOAST_BODY = "No videos were found at {url}. For a Topic channel, try adding /{tab} to the end of the URL."
+
+
+class PlaylistResolver:
+    def __init__(self, ydl, folder_per_album=False, filename_format=PlaylistConfig.TOPIC_FILENAME_FORMAT_DEFAULT):
+        self.ydl = ydl
+        self.folder_per_album = folder_per_album
+        self.filename_format = filename_format
+        try:
+            self.filename_format.format(track="01", artist="artist", title="title")
+        except (KeyError, IndexError, ValueError) as e:
+            logging.error(f"Invalid {PlaylistConfig.TOPIC_FILENAME_FORMAT_ENV} '{filename_format}' ({e}). Using the default.")
+            self.filename_format = PlaylistConfig.TOPIC_FILENAME_FORMAT_DEFAULT
+
+    @staticmethod
+    def fallback_url(url):
+        match = PlaylistConfig.CHANNEL_ROOT_PATTERN.match(url or "")
+        return f"{match.group(1)}/{PlaylistConfig.FALLBACK_TAB}" if match else None
+
+    @staticmethod
+    def is_playlist_link(entry):
+        if entry.get("_type") == "playlist":
+            return True
+        if entry.get("ie_key") in PlaylistConfig.PLAYLIST_IE_KEYS:
+            return True
+        return PlaylistConfig.PLAYLIST_URL_MARKER in (entry.get("url") or "")
+
+    @staticmethod
+    def folder_name(info):
+        title = info.get("title") or info.get("id") or PlaylistConfig.DEFAULT_TITLE
+        return re.sub(PlaylistConfig.INVALID_FOLDER_CHARS, "-", str(title)).strip() or PlaylistConfig.DEFAULT_TITLE
+
+    @staticmethod
+    def artist(info):
+        match = PlaylistConfig.TOPIC_ARTIST_PATTERN.match(info.get("title") or "")
+        return match.group("artist") if match else None
+
+    def filename(self, entry, artist, track):
+        title = entry.get("title")
+        if not artist or not title:
+            return None
+        return self.filename_format.format(track=str(track).zfill(PlaylistConfig.TRACK_NUMBER_PAD), artist=artist, title=title)
+
+    def resolve(self, info):
+        artist = self.artist(info)
+        for entry, folders, track in self._walk(info, []):
+            yield entry, (folders if self.folder_per_album else folders[:1]), self.filename(entry, artist, track)
+
+    def _walk(self, info, parents, depth=0):
+        folders = parents + [self.folder_name(info)]
+        entries = info.get("entries")
+        if entries is None:
+            entries = []
+
+        for track, entry in enumerate(entries, start=1):
+            if not entry:
+                continue
+
+            if "entries" in entry:
+                if depth < PlaylistConfig.MAX_DEPTH:
+                    yield from self._walk(entry, folders, depth + 1)
+
+            elif self.is_playlist_link(entry):
+                link = entry.get("url") or entry.get("webpage_url")
+                if not link or depth >= PlaylistConfig.MAX_DEPTH:
+                    continue
+                try:
+                    sub_info = self.ydl.extract_info(link, download=False)
+                except Exception as e:
+                    logging.error(f"Error extracting nested playlist {link}: {e}")
+                    continue
+                if not sub_info:
+                    continue
+                if "entries" in sub_info:
+                    if not sub_info.get("title") and entry.get("title"):
+                        sub_info["title"] = entry["title"]
+                    yield from self._walk(sub_info, folders, depth + 1)
+                else:
+                    yield sub_info, folders, track
+
+            else:
+                yield entry, folders, track
+
+
 class DownloadManager:
     def __init__(self):
         self.download_queue = queue.Queue()
@@ -69,6 +175,12 @@ class DownloadManager:
         if self.embed_subs:
             self.subtitle_pps.append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": self.write_subs})
 
+        self.folder_per_album = bool(os.getenv(PlaylistConfig.FOLDER_PER_ALBUM_ENV, PlaylistConfig.FOLDER_PER_ALBUM_DEFAULT).lower() == "true")
+        logging.info(f"Folder Per Album: {self.folder_per_album}")
+
+        self.topic_filename_format = os.getenv(PlaylistConfig.TOPIC_FILENAME_FORMAT_ENV, PlaylistConfig.TOPIC_FILENAME_FORMAT_DEFAULT)
+        logging.info(f"Topic Filename Format: {self.topic_filename_format}")
+
         self.thread_count = int(os.getenv("THREAD_COUNT", "4"))
         logging.info(f"Thread Count: {self.thread_count}")
 
@@ -88,6 +200,7 @@ class DownloadManager:
             "no_warnings": True,
         }
         self.ydl_for_parsing = yt_dlp.YoutubeDL(parsing_opts)
+        self.playlist_resolver = PlaylistResolver(self.ydl_for_parsing, self.folder_per_album, self.topic_filename_format)
 
         self.temp_folder = "/temp"
         self.cleanup_temp_folder()
@@ -129,13 +242,37 @@ class DownloadManager:
             return
 
         if "entries" in yt_info_dict:
-            playlist_name = re.sub(r'[<>:"/\\|?*]', "-", yt_info_dict.get("title"))
-            item_info["folder_name"] = f'{item_info.get("folder_name")}/{playlist_name}'
-            logging.info(f"Adding playlist: {playlist_name} to queue")
-            for entry in yt_info_dict["entries"]:
-                self._enqueue_item(entry, item_info)
+            queued = self._queue_playlist(yt_info_dict, item_info)
+
+            if queued == 0:
+                retry_url = PlaylistResolver.fallback_url(url)
+                if retry_url:
+                    logging.info(f"Nothing found at {url}. Trying {retry_url}")
+                    try:
+                        retry_info = self.ydl_for_parsing.extract_info(retry_url, download=False)
+                        if retry_info and "entries" in retry_info:
+                            queued = self._queue_playlist(retry_info, item_info)
+                    except Exception as e:
+                        logging.error(f"Error extracting info from {retry_url}: {e}")
+
+            if queued == 0:
+                logging.warning(f"No downloadable items found at {url}")
+                body = PlaylistConfig.EMPTY_TOAST_BODY.format(url=url, tab=PlaylistConfig.FALLBACK_TAB)
+                self.socketio.emit("toast", {"title": PlaylistConfig.EMPTY_TOAST_TITLE, "body": body})
         else:
             self._enqueue_item(yt_info_dict, item_info)
+
+    def _queue_playlist(self, playlist_info, item_info):
+        base_folder = item_info.get("folder_name")
+        queued = 0
+        for entry, subfolders, filename in self.playlist_resolver.resolve(playlist_info):
+            entry_info = dict(item_info)
+            entry_info["filename"] = filename if item_info.get("audio_only") else None
+            entry_info["folder_name"] = PlaylistConfig.FOLDER_SEPARATOR.join([base_folder] + subfolders)
+            self._enqueue_item(entry, entry_info)
+            queued += 1
+        logging.info(f"Queued {queued} item(s) from playlist: {playlist_info.get('title')}")
+        return queued
 
     def _enqueue_item(self, yt_info_dict, item_info):
         try:
@@ -149,6 +286,7 @@ class DownloadManager:
                 "status": "Pending",
                 "progress": "0%",
                 "folder_name": item_info.get("folder_name"),
+                "filename": item_info.get("filename"),
                 "download_settings": item_info.get("download_settings"),
                 "audio_only": item_info.get("audio_only"),
                 "skipped": False,
@@ -205,7 +343,7 @@ class DownloadManager:
         else:
             download_format = f"{video_format_id}+{audio_format_id}/bestvideo+bestaudio/best"
 
-        item_title = re.sub(r'[<>:"/\\|?*]', "-", item.get("title"))
+        item_title = re.sub(r'[<>:"/\\|?*]', "-", item.get("filename") or item.get("title"))
         final_path = f"/data/{folder_name}"
 
         ydl_opts = {
