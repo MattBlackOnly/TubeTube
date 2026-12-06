@@ -29,9 +29,9 @@ class PlaylistConfig:
     TRACK_NUMBER_PAD = 2
 
     CHANNEL_ROOT_PATTERN = re.compile(
-        r"^(https?://(?:www\.|m\.|music\.)?youtube\.com/"
+        r"^(https?://(?:(?:www|m|music)\.)?youtube\.com/"
         r"(?:channel/UC[\w-]{22}|@[\w.\-]+))"
-        r"(?:/(?:videos|releases|featured|shorts|streams))?/?(?:\?.*)?$"
+        r"(?:/(?:videos|releases|featured|shorts|streams|playlists))?/?(?:\?.*)?$"
     )
     CHANNEL_TABS = ("videos", "releases")
 
@@ -55,8 +55,26 @@ class PlaylistResolver:
         match = PlaylistConfig.CHANNEL_ROOT_PATTERN.match(url or "")
         if not match:
             return []
+    
         base_url = match.group(1)
-        return [f"{base_url}/{tab}" for tab in PlaylistConfig.CHANNEL_TABS]
+    
+        if "music.youtube.com" in url:
+            return [
+                base_url,
+                base_url.replace(
+                    "music.youtube.com",
+                    "www.youtube.com"
+                ) + "/releases",
+                base_url.replace(
+                    "music.youtube.com",
+                    "www.youtube.com"
+                ) + "/videos",
+            ]
+    
+        return [
+            f"{base_url}/releases",
+            f"{base_url}/videos",
+        ]
 
     @staticmethod
     def is_playlist_link(entry):
