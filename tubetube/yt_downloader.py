@@ -15,7 +15,7 @@ class PlaylistConfig:
     FOLDER_PER_ALBUM_ENV = "FOLDER_PER_ALBUM"
     FOLDER_PER_ALBUM_DEFAULT = "False"
 
-    MAX_DEPTH = 3
+    MAX_DEPTH = 8
     PLAYLIST_IE_KEYS = ("YoutubeTab", "YoutubePlaylist")
     PLAYLIST_URL_MARKER = "youtube.com/playlist?list="
 
@@ -31,7 +31,7 @@ class PlaylistConfig:
     CHANNEL_ROOT_PATTERN = re.compile(
         r"^(https?://(?:www\.|m\.|music\.)?youtube\.com/"
         r"(?:channel/UC[\w-]{22}|@[\w.\-]+))"
-        r"(?:/(?:videos|releases))?/?(?:\?.*)?$"
+        r"(?:/(?:videos|releases|featured|shorts|streams))?/?(?:\?.*)?$"
     )
     CHANNEL_TABS = ("videos", "releases")
 
@@ -82,45 +82,68 @@ class PlaylistResolver:
             return None
         return self.filename_format.format(track=str(track).zfill(PlaylistConfig.TRACK_NUMBER_PAD), artist=artist, title=title)
 
+    @staticmethod
+    def _entry_url(entry):
+        url = entry.get("webpage_url") or entry.get("url")
+        if url and isinstance(url, str) and url.startswith(("http://", "https://")):
+            return url
+
+        identifier = url or entry.get("id")
+        if not identifier:
+            return None
+
+        if PlaylistResolver.is_playlist_link(entry):
+            return f"https://www.youtube.com/playlist?list={identifier}"
+        return f"https://www.youtube.com/watch?v={identifier}"
+
     def resolve(self, info):
         artist = self.artist(info)
+        seen = set()
         for entry, folders, track in self._walk(info, []):
-            yield entry, (folders if self.folder_per_album else folders[:1]), self.filename(entry, artist, track)
+            video_id = entry.get("id")
+            entry_url = self._entry_url(entry)
+            key = video_id or entry_url
+            if not entry_url or (key and key in seen):
+                continue
+            if key:
+                seen.add(key)
+            resolved_entry = dict(entry)
+            resolved_entry["webpage_url"] = entry_url
+            yield resolved_entry, (folders if self.folder_per_album else folders[:1]), self.filename(entry, artist, track)
 
     def _walk(self, info, parents, depth=0):
+        if not info or depth > PlaylistConfig.MAX_DEPTH:
+            return
+
         folders = parents + [self.folder_name(info)]
-        entries = info.get("entries")
-        if entries is None:
-            entries = []
+        entries = info.get("entries") or []
 
         for track, entry in enumerate(entries, start=1):
             if not entry:
                 continue
 
-            if "entries" in entry:
-                if depth < PlaylistConfig.MAX_DEPTH:
-                    yield from self._walk(entry, folders, depth + 1)
+            if entry.get("entries") is not None:
+                yield from self._walk(entry, folders, depth + 1)
+                continue
 
-            elif self.is_playlist_link(entry):
-                link = entry.get("url") or entry.get("webpage_url")
+            if self.is_playlist_link(entry):
+                link = self._entry_url(entry)
                 if not link or depth >= PlaylistConfig.MAX_DEPTH:
                     continue
                 try:
                     sub_info = self.ydl.extract_info(link, download=False)
                 except Exception as e:
-                    logging.error(f"Error extracting nested playlist {link}: {e}")
+                    logging.warning(f"Error expanding playlist {link}: {e}")
                     continue
-                if not sub_info:
-                    continue
-                if "entries" in sub_info:
+                if sub_info and sub_info.get("entries") is not None:
                     if not sub_info.get("title") and entry.get("title"):
                         sub_info["title"] = entry["title"]
                     yield from self._walk(sub_info, folders, depth + 1)
-                else:
+                elif sub_info:
                     yield sub_info, folders, track
+                continue
 
-            else:
-                yield entry, folders, track
+            yield entry, folders, track
 
 
 class DownloadManager:
@@ -231,89 +254,118 @@ class DownloadManager:
         if "&list=" in url:
             url = re.sub(r"&list=.*", "", url)
 
-        with self.lock:
-            parsed_identifier = helpers.parse_video_id(url)
-            if any(item["url"] == url or item["video_identifier"] == parsed_identifier for item in self.all_items.values()):
-                logging.info(f"URL {url} is already in the queue or being downloaded.")
-                self.socketio.emit("toast", {"title": "Duplicate URL", "body": f"The video '{url}' is already in the queue or being processed."})
-                return
-
-        yt_info_dict = None
-        extraction_error = None
-
-        try:
-            yt_info_dict = self.ydl_for_parsing.extract_info(url, download=False)
-            if yt_info_dict:
-                logging.info(f"Extracted info for {yt_info_dict.get('title', 'unknown')}")
-        except Exception as e:
-            extraction_error = e
-            logging.warning(f"Initial extraction failed for {url}: {e}")
-
-        if yt_info_dict and "entries" not in yt_info_dict:
-            self._enqueue_item(yt_info_dict, item_info)
+        channel_tabs = PlaylistResolver.fallback_urls(url)
+        if channel_tabs:
+            self._queue_channel_tabs(url, channel_tabs, item_info)
             return
 
-        queued = 0
-        if yt_info_dict and yt_info_dict.get("entries"):
-            queued = self._queue_playlist(yt_info_dict, item_info)
+        try:
+            info = self.ydl_for_parsing.extract_info(url, download=False)
+        except Exception as e:
+            logging.error(f"Error extracting info for {url}: {e}")
+            self.socketio.emit("toast", {
+                "title": "Failed to add item to the queue.",
+                "body": f"Please check the URL.\n\n{e}",
+            })
+            return
 
-        if queued == 0:
-            seen = set()
-            combined_entries = []
+        if not info:
+            return
+        if info.get("entries") is not None:
+            queued = self._queue_playlist(info, item_info)
+            if queued == 0:
+                self.socketio.emit("toast", {
+                    "title": PlaylistConfig.EMPTY_TOAST_TITLE,
+                    "body": PlaylistConfig.EMPTY_TOAST_BODY.format(url=url),
+                })
+        else:
+            self._enqueue_item(info, item_info)
 
-            for candidate_url in PlaylistResolver.fallback_urls(url):
-                try:
-                    logging.info(f"Trying YouTube channel tab: {candidate_url}")
-                    tab_info = self.ydl_for_parsing.extract_info(candidate_url, download=False)
-                    if not tab_info or not tab_info.get("entries"):
+    def _queue_channel_tabs(self, original_url, candidate_urls, item_info):
+        combined_entries = []
+        seen_entries = set()
+        channel_title = None
+        tab_errors = []
+
+        for candidate_url in candidate_urls:
+            try:
+                logging.info(f"Extracting channel tab: {candidate_url}")
+                tab_info = self.ydl_for_parsing.extract_info(candidate_url, download=False)
+                if not tab_info:
+                    continue
+                channel_title = channel_title or tab_info.get("channel") or tab_info.get("uploader") or tab_info.get("title")
+                for entry in tab_info.get("entries") or []:
+                    if not entry:
                         continue
+                    identity = entry.get("id") or entry.get("url") or entry.get("webpage_url")
+                    if identity and identity in seen_entries:
+                        continue
+                    if identity:
+                        seen_entries.add(identity)
+                    combined_entries.append(entry)
+            except Exception as e:
+                tab_errors.append(f"{candidate_url}: {e}")
+                logging.warning(f"Could not extract {candidate_url}: {e}")
 
-                    for entry in tab_info["entries"]:
-                        if not entry:
-                            continue
-                        entry_id = entry.get("id") or entry.get("url") or entry.get("webpage_url")
-                        if entry_id and entry_id in seen:
-                            continue
-                        if entry_id:
-                            seen.add(entry_id)
-                        combined_entries.append(entry)
-
-                except Exception as e:
-                    logging.warning(f"Could not extract {candidate_url}: {e}")
-
-            if combined_entries:
-                playlist_info = {
-                    "title": (yt_info_dict or {}).get("title") or "YouTube Channel",
-                    "entries": combined_entries,
-                }
-                queued = self._queue_playlist(playlist_info, item_info)
-
-        if queued == 0:
-            logging.warning(f"No downloadable items found at {url}")
-            body = PlaylistConfig.EMPTY_TOAST_BODY.format(url=url)
-            if extraction_error:
-                body = f"{body}\n\nInitial error: {extraction_error}"
+        if not combined_entries:
+            body = PlaylistConfig.EMPTY_TOAST_BODY.format(url=original_url)
+            if tab_errors:
+                body += "\n\n" + "\n".join(tab_errors)
             self.socketio.emit("toast", {
                 "title": PlaylistConfig.EMPTY_TOAST_TITLE,
                 "body": body,
             })
+            return
+
+        playlist_info = {
+            "title": channel_title or "YouTube Channel",
+            "entries": combined_entries,
+        }
+        queued = self._queue_playlist(playlist_info, item_info)
+        logging.info(
+            f"Channel scan complete for {original_url}: "
+            f"{len(combined_entries)} top-level entries, {queued} tracks queued"
+        )
+        if queued == 0:
+            self.socketio.emit("toast", {
+                "title": PlaylistConfig.EMPTY_TOAST_TITLE,
+                "body": f"Channel tabs were found, but no individual tracks could be expanded for {original_url}.",
+            })
 
     def _queue_playlist(self, playlist_info, item_info):
-        base_folder = item_info.get("folder_name")
+        base_folder = item_info.get("folder_name") or "Downloads"
         queued = 0
         for entry, subfolders, filename in self.playlist_resolver.resolve(playlist_info):
+            entry_url = entry.get("webpage_url") or entry.get("url")
+            video_id = entry.get("id")
+            with self.lock:
+                duplicate = any(
+                    (video_id and item.get("video_identifier") == video_id)
+                    or (entry_url and item.get("url") == entry_url)
+                    for item in self.all_items.values()
+                )
+            if duplicate:
+                continue
+
             entry_info = dict(item_info)
             entry_info["filename"] = filename if item_info.get("audio_only") else None
-            entry_info["folder_name"] = PlaylistConfig.FOLDER_SEPARATOR.join([base_folder] + subfolders)
+            entry_info["folder_name"] = PlaylistConfig.FOLDER_SEPARATOR.join(
+                [base_folder] + subfolders
+            )
             self._enqueue_item(entry, entry_info)
             queued += 1
-        logging.info(f"Queued {queued} item(s) from playlist: {playlist_info.get('title')}")
+
+        logging.info(f"Queued {queued} individual item(s) from: {playlist_info.get('title')}")
         return queued
 
     def _enqueue_item(self, yt_info_dict, item_info):
         try:
             download_id = max(self.all_items.keys(), default=-1) + 1
-            url = yt_info_dict.get("webpage_url", yt_info_dict.get("url"))
+            url = yt_info_dict.get("webpage_url") or yt_info_dict.get("url")
+            if url and not str(url).startswith(("http://", "https://")):
+                url = f"https://www.youtube.com/watch?v={url}"
+            if not url:
+                raise ValueError("Download item has no usable URL")
             item = {
                 "video_identifier": yt_info_dict.get("id"),
                 "id": download_id,
@@ -426,6 +478,7 @@ class DownloadManager:
 
         ydl_opts["postprocessors"] = post_processors
 
+        ydl = None
         try:
             logging.info(f'Starting {threading.current_thread().name} Download: {item.get("title")}')
             ydl = yt_dlp.YoutubeDL(ydl_opts)
@@ -447,7 +500,8 @@ class DownloadManager:
 
         finally:
             self.socketio.emit("update_download_item", {"item": item})
-            ydl.close()
+            if ydl is not None:
+                ydl.close()
 
     def _progress_hook(self, d, download_id):
         if self.stop_signals[download_id].is_set():
