@@ -1,3 +1,4 @@
+
 import re
 import os
 import queue
@@ -28,6 +29,9 @@ class PlaylistConfig:
     TOPIC_ARTIST_PATTERN = re.compile(r"^(?P<artist>.+?)\s+-\s+(?:Topic|Releases)\b")
     TRACK_NUMBER_PAD = 2
 
+    EXCLUDED_RELEASE_KEYWORDS_ENV = "EXCLUDED_RELEASE_KEYWORDS"
+    EXCLUDED_RELEASE_KEYWORDS_DEFAULT = "live,unplugged,concert,acoustic,demo"
+
     CHANNEL_ROOT_PATTERN = re.compile(
         r"^(https?://(?:(?:www|m|music)\.)?youtube\.com/"
         r"(?:channel/UC[\w-]{22}|@[\w.\-]+))"
@@ -38,6 +42,27 @@ class PlaylistConfig:
 
     EMPTY_TOAST_TITLE = "Nothing found to download"
     EMPTY_TOAST_BODY = "No videos or releases were found at {url}."
+
+    @staticmethod
+    def is_excluded_release(title):
+        keywords = os.getenv(
+            PlaylistConfig.EXCLUDED_RELEASE_KEYWORDS_ENV,
+            PlaylistConfig.EXCLUDED_RELEASE_KEYWORDS_DEFAULT,
+        )
+        if not keywords.strip():
+            return False
+
+        normalised_title = re.sub(r"[^a-z0-9]+", " ", str(title or "").casefold()).strip()
+        if not normalised_title:
+            return False
+
+        padded_title = f" {normalised_title} "
+        for keyword in keywords.split(","):
+            normalised_keyword = re.sub(r"[^a-z0-9]+", " ", keyword.casefold()).strip()
+            if normalised_keyword and f" {normalised_keyword} " in padded_title:
+                return True
+
+        return False
 
 
 class PlaylistResolver:
@@ -218,6 +243,12 @@ class DownloadManager:
         self.topic_filename_format = os.getenv(PlaylistConfig.TOPIC_FILENAME_FORMAT_ENV, PlaylistConfig.TOPIC_FILENAME_FORMAT_DEFAULT)
         logging.info(f"Topic Filename Format: {self.topic_filename_format}")
 
+        excluded_keywords = os.getenv(
+            PlaylistConfig.EXCLUDED_RELEASE_KEYWORDS_ENV,
+            PlaylistConfig.EXCLUDED_RELEASE_KEYWORDS_DEFAULT,
+        )
+        logging.info(f"Excluded Release Keywords: {excluded_keywords or '(disabled)'}")
+
         self.thread_count = int(os.getenv("THREAD_COUNT", "4"))
         logging.info(f"Thread Count: {self.thread_count}")
 
@@ -309,6 +340,11 @@ class DownloadManager:
                 items = ytm.get_artist_albums(block["browseId"], block["params"], limit=None)
 
             for item in items:
+                release_title = item.get("title")
+                if PlaylistConfig.is_excluded_release(release_title):
+                    logging.info(f"Skipping excluded release: {release_title}")
+                    continue
+
                 browse_id = item.get("browseId")
                 if not browse_id or browse_id in seen:
                     continue
@@ -317,7 +353,12 @@ class DownloadManager:
                 try:
                     album = ytm.get_album(browse_id)
                 except Exception as e:
-                    logging.warning(f"Could not read release {item.get('title')}: {e}")
+                    logging.warning(f"Could not read release {release_title}: {e}")
+                    continue
+
+                album_title = album.get("title") or release_title
+                if PlaylistConfig.is_excluded_release(album_title):
+                    logging.info(f"Skipping excluded album: {album_title}")
                     continue
 
                 playlist_id = album.get("audioPlaylistId")
@@ -327,7 +368,7 @@ class DownloadManager:
                         "ie_key": "YoutubeTab",
                         "id": playlist_id,
                         "url": f"https://www.youtube.com/playlist?list={playlist_id}",
-                        "title": album.get("title") or item.get("title"),
+                        "title": album_title,
                     })
                 else:
                     for track in album.get("tracks") or []:
@@ -363,7 +404,16 @@ class DownloadManager:
                     or tab_info.get("title")
                 )
                 channel_id = channel_id or tab_info.get("channel_id")
-                release_entries.extend(tab_info.get("entries") or [])
+
+                for entry in tab_info.get("entries") or []:
+                    if not entry:
+                        continue
+                    release_title = entry.get("title")
+                    if PlaylistConfig.is_excluded_release(release_title):
+                        logging.info(f"Skipping excluded release: {release_title}")
+                        continue
+                    release_entries.append(entry)
+
             except Exception as e:
                 tab_errors.append(f"{candidate_url}: {e}")
                 logging.warning(f"Could not extract releases from {candidate_url}: {e}")
@@ -386,7 +436,7 @@ class DownloadManager:
         if not combined_entries:
             body = PlaylistConfig.EMPTY_TOAST_BODY.format(url=original_url)
             if tab_errors:
-                body += "\\n\\n" + "\\n".join(tab_errors)
+                body += "\n\n" + "\n".join(tab_errors)
             self.socketio.emit("toast", {
                 "title": PlaylistConfig.EMPTY_TOAST_TITLE,
                 "body": body,
@@ -449,6 +499,7 @@ class DownloadManager:
                 url = f"https://www.youtube.com/watch?v={url}"
             if not url:
                 raise ValueError("Download item has no usable URL")
+
             item = {
                 "video_identifier": yt_info_dict.get("id"),
                 "id": download_id,
@@ -486,7 +537,6 @@ class DownloadManager:
                     self.all_items[download_id]["status"] = "Cancelled"
                     logging.info(f"Item {download_id} marked as skipped.")
                     self.socketio.emit("update_download_item", {"item": self.all_items[download_id]})
-
                 else:
                     self._download_item(download_id)
 
