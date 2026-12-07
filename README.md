@@ -1,3 +1,4 @@
+
 ![Logo](tubetube/static/tubetube.png)
 
 
@@ -78,6 +79,7 @@ Video:
 
 To effectively manage subtitles, enable `ALLOW_AUTO_SUBS` in conjunction with either `WRITE_SUBS` or `EMBED_SUBS`. This configuration will attempt to download actual subtitles, and if they are not available, it will default to using automatically generated subtitles.
 
+
 ## Configuration via Environment Variables
 
 Customize the behavior of **TubeTube** by setting the following environment variables in your `docker-compose.yml` file:
@@ -100,12 +102,26 @@ environment:
   - THREAD_COUNT=4                  # Number of threads for processing (default: 4)
   - YTDLP_UPDATE=                   # Auto-update yt-dlp: "latest" or "nightly" (default: disabled)
   - YTDLP_UPDATE_HOUR=3             # Hour to run the yt-dlp update, 0-23 (default: 3)
+  - FOLDER_PER_ALBUM=false          # Create separate folders for albums in nested playlists (default: false)
+  - TOPIC_FILENAME_FORMAT={artist} - {title} # Filename format for YouTube Topic releases
+  - EXCLUDED_RELEASE_KEYWORDS=live,unplugged,concert,acoustic,demo # Keywords used to skip matching artist releases
 ```
+
+
+### Playlist & Album Configuration
+
+- `FOLDER_PER_ALBUM` — When set to `true`, organizes tracks into individual album folders when downloading nested playlists. Defaults to `false`.
+
+- `TOPIC_FILENAME_FORMAT` — Controls the filename format for YouTube Topic artist releases. Supports `{track}`, `{artist}` and `{title}` placeholders. The track number is zero-padded to two digits. Defaults to `{artist} - {title}`.
+
+- `EXCLUDED_RELEASE_KEYWORDS` — Comma-separated keywords used to skip matching albums and singles when scanning YouTube Music artist releases. Matching is case-insensitive. Defaults to `live,unplugged,concert,acoustic,demo`. Set an empty value to disable filtering.
+
 
 ### yt-dlp Auto-Update
 
 - `YTDLP_UPDATE` — When set to `latest` or `nightly`, yt-dlp will be upgraded automatically once per day at the specified hour. Unset by default — the version pinned in the image is used.
 - `YTDLP_UPDATE_HOUR` — Only applies when `YTDLP_UPDATE` is set. Accepts 0-23. Update logs are written to `ytdlp-update.log` in your config directory.
+
 
 ## Screenshots
 
