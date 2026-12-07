@@ -31,6 +31,12 @@ class PlaylistConfig:
     EXCLUDED_RELEASE_KEYWORDS_ENV = "EXCLUDED_RELEASE_KEYWORDS"
     EXCLUDED_RELEASE_KEYWORDS_DEFAULT = "live,unplugged,concert,acoustic,demo"
 
+    VERSION_WORDS = re.compile(
+        r"\b(?:mix|remix|edit|version|dub|instrumental|a cappella|acapella|sped up|slowed|reverb|vip|remaster(?:ed)?|clean|explicit)\b",
+        re.IGNORECASE,
+    )
+    VERSION_GROUP = re.compile(r"[\(\[][^\)\]]*[\)\]]|\s[-\u2013\u2014]\s.*$")
+
     CHANNEL_ROOT_PATTERN = re.compile(
         r"^(https?://(?:(?:www|m|music)\.)?youtube\.com/"
         r"(?:channel/UC[\w-]{22}|@[\w.\-]+))"
@@ -62,6 +68,22 @@ class PlaylistConfig:
                 return True
 
         return False
+
+    @staticmethod
+    def split_version(title):
+        """'Song (Extended Mix)' -> ('song', '(Extended Mix)'): the song's base name and its version text."""
+        versions = []
+
+        def take(match):
+            text = match.group(0)
+            if PlaylistConfig.VERSION_WORDS.search(text) or PlaylistConfig.is_excluded_release(text):
+                versions.append(text)
+                return " "
+            return text
+
+        base = PlaylistConfig.VERSION_GROUP.sub(take, str(title or ""))
+        base = re.sub(r"[^a-z0-9]+", " ", base.casefold()).strip()
+        return base, " ".join(versions)
 
 
 class PlaylistResolver:
@@ -126,9 +148,10 @@ class PlaylistResolver:
             return f"https://www.youtube.com/playlist?list={identifier}"
         return f"https://www.youtube.com/watch?v={identifier}"
 
-    def resolve(self, info, flatten_folders=False):
+    def resolve(self, info, flatten_folders=False, unique_songs=False):
         artist = self.artist(info)
         seen = set()
+        items = []
         for entry, folders, track in self._walk(info, []):
             video_id = entry.get("id")
             entry_url = self._entry_url(entry)
@@ -139,8 +162,33 @@ class PlaylistResolver:
                 seen.add(key)
             resolved_entry = dict(entry)
             resolved_entry["webpage_url"] = entry_url
+            items.append((resolved_entry, folders, track))
+
+        if unique_songs:
+            items = self._one_version_per_song(items)
+
+        for resolved_entry, folders, track in items:
             keep_album_folders = self.folder_per_album and not flatten_folders
-            yield resolved_entry, (folders if keep_album_folders else folders[:1]), self.filename(entry, artist, track)
+            yield resolved_entry, (folders if keep_album_folders else folders[:1]), self.filename(resolved_entry, artist, track)
+
+    @staticmethod
+    def _one_version_per_song(items):
+        """Keep one entry per song: the first normal version, or the first live/demo/etc. one if no normal version exists."""
+        chosen = {}
+        for index, (entry, folders, _track) in enumerate(items):
+            base, version = PlaylistConfig.split_version(entry.get("title"))
+            excluded = PlaylistConfig.is_excluded_release(version) or any(
+                PlaylistConfig.is_excluded_release(folder) for folder in folders[1:]
+            )
+            key = base or entry.get("id") or index
+            if key not in chosen or (chosen[key][1] and not excluded):
+                chosen[key] = (index, excluded)
+
+        keep = {index for index, _ in chosen.values()}
+        for index, (entry, _folders, _track) in enumerate(items):
+            if index not in keep:
+                logging.info(f"Skipping alternate version: {entry.get('title')}")
+        return [item for index, item in enumerate(items) if index in keep]
 
     def _walk(self, info, parents, depth=0):
         if not info or depth > PlaylistConfig.MAX_DEPTH:
@@ -325,6 +373,11 @@ class DownloadManager:
         if not channel_id:
             match = PlaylistConfig.CHANNEL_ID_PATTERN.search(channel_url or "")
             channel_id = match.group(1) if match else None
+        if not channel_id and "/@" in (channel_url or ""):
+            tabs = PlaylistResolver.fallback_urls(channel_url)
+            if tabs:
+                home = self.ydl_for_parsing.extract_info(tabs[0].rsplit("/", 1)[0] + "/featured", download=False)
+                channel_id = (home or {}).get("channel_id")
         if not channel_id:
             return None, []
 
@@ -340,8 +393,8 @@ class DownloadManager:
 
             for item in items:
                 release_title = item.get("title")
-                if PlaylistConfig.is_excluded_release(release_title):
-                    logging.info(f"Skipping excluded release: {release_title}")
+                if section == "albums" and PlaylistConfig.is_excluded_release(release_title):
+                    logging.info(f"Skipping excluded album: {release_title}")
                     continue
 
                 browse_id = item.get("browseId")
@@ -356,10 +409,9 @@ class DownloadManager:
                     continue
 
                 album_title = album.get("title") or release_title
-                if PlaylistConfig.is_excluded_release(album_title):
+                if section == "albums" and PlaylistConfig.is_excluded_release(album_title):
                     logging.info(f"Skipping excluded album: {album_title}")
                     continue
-
                 playlist_id = album.get("audioPlaylistId")
                 if playlist_id:
                     entries.append({
@@ -451,6 +503,7 @@ class DownloadManager:
             playlist_info,
             item_info,
             flatten_folders=True,
+            unique_songs=True,
         )
         logging.info(
             f"Music release scan complete for {original_url}: "
@@ -462,11 +515,11 @@ class DownloadManager:
                 "body": f"Music releases were found, but no individual tracks could be expanded for {original_url}.",
             })
 
-    def _queue_playlist(self, playlist_info, item_info, flatten_folders=False):
+    def _queue_playlist(self, playlist_info, item_info, flatten_folders=False, unique_songs=False):
         base_folder = item_info.get("folder_name") or "Downloads"
         queued = 0
         for entry, subfolders, filename in self.playlist_resolver.resolve(
-            playlist_info, flatten_folders=flatten_folders
+            playlist_info, flatten_folders=flatten_folders, unique_songs=unique_songs
         ):
             entry_url = entry.get("webpage_url") or entry.get("url")
             video_id = entry.get("id")
