@@ -663,6 +663,14 @@ class DownloadManager:
 
         item_title = re.sub(r'[<>:"/\\|?*]', "-", item.get("filename") or item.get("title"))
         final_path = f"/data/{folder_name}"
+        expected_ext = download_settings.get("audio_ext", "m4a") if item.get("audio_only") else "mp4"
+        
+        if os.path.exists(os.path.join(final_path, f"{item_title}.{expected_ext}")):
+            item["status"] = "Complete"
+            item["progress"] = "Already exists"
+            logging.info(f'Skipping, file already exists: {item.get("title")}')
+            self.socketio.emit("update_download_item", {"item": item})
+            return
 
         ydl_opts = {
             "ignore_no_formats_error": True,
@@ -677,7 +685,7 @@ class DownloadManager:
             "live_from_start": True,
             "extractor_args": {"youtubetab": {"skip": ["authcheck"]}},
             "paths": {"home": final_path, "temp": self.temp_folder},
-            "no_overwrites": True,
+            "nooverwrites": True,
             "verbose": self.verbose_ytdlp,
             "no_mtime": True,
             "format_sort": [f"lang:{self.preferred_language}", f"acodec:{self.preferred_audio_codec}", "quality", "size", f"vcodec:{self.preferred_video_codec}", f"vext:{self.preferred_video_ext}"],
