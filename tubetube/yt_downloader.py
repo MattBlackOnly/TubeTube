@@ -148,11 +148,11 @@ class PlaylistResolver:
             return f"https://www.youtube.com/playlist?list={identifier}"
         return f"https://www.youtube.com/watch?v={identifier}"
 
-    def resolve(self, info, flatten_folders=False, unique_songs=False):
+    def resolve(self, info, flatten_folders=False, unique_songs=False, progress=None):
         artist = self.artist(info)
         seen = set()
         items = []
-        for entry, folders, track in self._walk(info, []):
+        for entry, folders, track in self._walk(info, [], progress=progress):
             video_id = entry.get("id")
             entry_url = self._entry_url(entry)
             key = video_id or entry_url
@@ -190,7 +190,7 @@ class PlaylistResolver:
                 logging.info(f"Skipping alternate version: {entry.get('title')}")
         return [item for index, item in enumerate(items) if index in keep]
 
-    def _walk(self, info, parents, depth=0):
+    def _walk(self, info, parents, depth=0, progress=None):
         if not info or depth > PlaylistConfig.MAX_DEPTH:
             return
 
@@ -202,13 +202,15 @@ class PlaylistResolver:
                 continue
 
             if entry.get("entries") is not None:
-                yield from self._walk(entry, folders, depth + 1)
+                yield from self._walk(entry, folders, depth + 1, progress)
                 continue
 
             if self.is_playlist_link(entry):
                 link = self._entry_url(entry)
                 if not link or depth >= PlaylistConfig.MAX_DEPTH:
                     continue
+                if progress and depth == 0:
+                    progress(track, len(entries), entry.get("title"))
                 try:
                     sub_info = self.ydl.extract_info(link, download=False)
                 except Exception as e:
@@ -217,7 +219,7 @@ class PlaylistResolver:
                 if sub_info and sub_info.get("entries") is not None:
                     if not sub_info.get("title") and entry.get("title"):
                         sub_info["title"] = entry["title"]
-                    yield from self._walk(sub_info, folders, depth + 1)
+                    yield from self._walk(sub_info, folders, depth + 1, progress)
                 elif sub_info:
                     yield sub_info, folders, track
                 continue
@@ -341,7 +343,13 @@ class DownloadManager:
 
         channel_tabs = PlaylistResolver.fallback_urls(url)
         if channel_tabs:
-            self._queue_channel_tabs(url, channel_tabs, item_info)
+            scan_id = self._scan_start(url)
+            try:
+                self._queue_channel_tabs(url, channel_tabs, item_info, lambda text: self._scan_update(scan_id, text))
+            except DownloadCancelledException:
+                logging.info(f"Channel scan cancelled: {url}")
+            finally:
+                self._scan_finish(scan_id)
             return
 
         try:
@@ -366,7 +374,39 @@ class DownloadManager:
         else:
             self._enqueue_item(info, item_info)
 
-    def _ytmusic_artist_entries(self, channel_url, channel_id=None):
+    def _scan_start(self, url):
+        """Add a placeholder row to the table while a channel is being scanned."""
+        with self.lock:
+            scan_id = max(self.all_items.keys(), default=-1) + 1
+            self.all_items[scan_id] = {
+                "id": scan_id,
+                "title": f"Scanning channel: {url.split('?')[0]}",
+                "url": None,
+                "video_identifier": None,
+                "status": "Scanning",
+                "progress": "Starting...",
+                "skipped": False,
+            }
+        self.socketio.emit("update_download_list", self.all_items)
+        return scan_id
+
+    def _scan_update(self, scan_id, text):
+        with self.lock:
+            item = self.all_items.get(scan_id)
+            if item is None:
+                raise DownloadCancelledException("Channel scan cancelled")
+            item["progress"] = text
+    
+        self.socketio.emit("update_download_item", {"item": item})
+
+    def _scan_finish(self, scan_id):
+        """Remove the placeholder row; the real tracks (if any) are already in the table."""
+        with self.lock:
+            removed = self.all_items.pop(scan_id, None)
+        if removed:
+            self.socketio.emit("remove_download_item", {"id": scan_id})
+
+    def _ytmusic_artist_entries(self, channel_url, channel_id=None, status=None):
         """Build a track list from an artist's YouTube Music albums and singles."""
         from ytmusicapi import YTMusic
 
@@ -391,8 +431,10 @@ class DownloadManager:
             if block.get("browseId") and block.get("params"):
                 items = ytm.get_artist_albums(block["browseId"], block["params"], limit=None)
 
-            for item in items:
+            for number, item in enumerate(items, start=1):
                 release_title = item.get("title")
+                if status:
+                    status(f"Reading {section} {number}/{len(items)}")
                 if section == "albums" and PlaylistConfig.is_excluded_release(release_title):
                     logging.info(f"Skipping excluded album: {release_title}")
                     continue
@@ -435,7 +477,7 @@ class DownloadManager:
         name = artist.get("name")
         return (f"{name} - Topic" if name else None), entries
 
-    def _queue_channel_tabs(self, original_url, candidate_urls, item_info):
+    def _queue_channel_tabs(self, original_url, candidate_urls, item_info, status=None):
         release_entries = []
         channel_title = None
         channel_id = None
@@ -472,11 +514,13 @@ class DownloadManager:
         combined_entries = []
         try:
             music_title, music_entries = self._ytmusic_artist_entries(
-                original_url, channel_id=channel_id
+                original_url, channel_id=channel_id, status=status
             )
             if music_entries:
                 combined_entries = music_entries
                 channel_title = music_title or channel_title
+        except DownloadCancelledException:
+            raise
         except Exception as e:
             tab_errors.append(f"YouTube Music lookup: {e}")
             logging.warning(f"YouTube Music artist lookup failed for {original_url}: {e}")
@@ -504,6 +548,7 @@ class DownloadManager:
             item_info,
             flatten_folders=True,
             unique_songs=True,
+            progress=(lambda number, total, title: status(f"Scanning releases {number}/{total}")) if status else None,
         )
         logging.info(
             f"Music release scan complete for {original_url}: "
@@ -515,11 +560,11 @@ class DownloadManager:
                 "body": f"Music releases were found, but no individual tracks could be expanded for {original_url}.",
             })
 
-    def _queue_playlist(self, playlist_info, item_info, flatten_folders=False, unique_songs=False):
+    def _queue_playlist(self, playlist_info, item_info, flatten_folders=False, unique_songs=False, progress=None):
         base_folder = item_info.get("folder_name") or "Downloads"
         queued = 0
         for entry, subfolders, filename in self.playlist_resolver.resolve(
-            playlist_info, flatten_folders=flatten_folders, unique_songs=unique_songs
+            playlist_info, flatten_folders=flatten_folders, unique_songs=unique_songs, progress=progress
         ):
             entry_url = entry.get("webpage_url") or entry.get("url")
             video_id = entry.get("id")
