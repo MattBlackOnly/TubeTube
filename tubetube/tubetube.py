@@ -1,6 +1,7 @@
+
 import logging
 import threading
-from flask import Flask, render_template
+from flask import Flask, render_template, request
 from flask_socketio import SocketIO
 from settings import Settings, Config
 from yt_downloader import DownloadManager
@@ -23,7 +24,28 @@ class WebApp(Settings, DownloadManager):
 
         @self.socketio.on("connect")
         def handle_connect():
-            threading.Thread(target=self.client_connect, daemon=True).start()
+            logging.info("Client connected")
+
+        @self.socketio.on("get_initial_data")
+        def handle_initial_data():
+            sid = request.sid
+
+            logging.info(f"Sending initial data to client {sid}")
+
+            self.socketio.emit(
+                "update_folder_locations",
+                {
+                    "audio": self.audio_locations,
+                    "video": self.video_locations,
+                },
+                to=sid,
+            )
+
+            self.socketio.emit(
+                "update_download_list",
+                self.all_items,
+                to=sid,
+            )
 
         @self.socketio.on("download")
         def handle_download(item_info):
@@ -36,13 +58,6 @@ class WebApp(Settings, DownloadManager):
         @self.socketio.on("cancel_items")
         def handle_cancel_items(item_ids):
             threading.Thread(target=self.cancel_items, args=(item_ids,), daemon=True).start()
-
-    def client_connect(self):
-        self.socketio.emit(
-            "update_folder_locations",
-            {"audio": self.audio_locations, "video": self.video_locations},
-        )
-        self.socketio.emit("update_download_list", self.all_items)
 
     def download_stuff(self, item_info):
         folder_name = item_info.get("folder_name")
