@@ -37,6 +37,15 @@ function saveSelection() {
     localStorage.setItem('mediaType', mediaType);
 }
 
+socket.on('connect', function () {
+    console.log('Connected to TubeTube:', socket.id);
+    socket.emit('get_initial_data');
+});
+
+socket.on('disconnect', function (reason) {
+    console.log('Disconnected from TubeTube:', reason);
+});
+
 socket.on('update_folder_locations', function (data) {
     folderData = data;
     const savedMediaType = localStorage.getItem('mediaType') || 'video';
